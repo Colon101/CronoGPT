@@ -188,6 +188,30 @@ try {
   });
   assert.equal(authorizeMcpRequest(oauthAuthWithTrailingCredential).ok, false);
 
+  for (const [uri, status] of [
+    ["https://claude.ai/api/mcp/auth_callback", 201],
+    [redirectUri, 201],
+    ["https://claude.ai/api/mcp/auth_callback?next=evil", 400],
+    ["https://claude.ai/other", 400],
+    ["https://claude.ai.evil.example/api/mcp/auth_callback", 400],
+    ["http://claude.ai/api/mcp/auth_callback", 400],
+  ]) {
+    const registered = response();
+    await handleOAuthRequest(
+      request("POST", "/oauth/register", JSON.stringify({ redirect_uris: [uri] }), { "content-type": "application/json" }),
+      registered,
+      new URL(`${origin}/oauth/register`),
+    );
+    assert.equal(registered.status, status, uri);
+  }
+  const claudeAuthorized = await authorize({
+    redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  assert.equal(claudeAuthorized.status, 302);
+  assert.ok(claudeAuthorized.headers.location.startsWith("https://claude.ai/api/mcp/auth_callback?code="));
+
   const oversized = response();
   await handleOAuthRequest(
     request("POST", "/oauth/register", "x".repeat(64 * 1024 + 1), { "content-type": "application/json" }),

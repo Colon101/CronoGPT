@@ -10,6 +10,8 @@ const MAX_OAUTH_REQUEST_BODY_BYTES = 64 * 1024;
 const ACCESS_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30;
 const REFRESH_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 180;
 const AUTH_CODE_TTL_SECONDS = 60 * 10;
+// Claude web, desktop and mobile all use this one fixed callback.
+const CLAUDE_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback";
 const consumedAuthorizationCodes = new Map<string, number>();
 
 interface SignedPayload {
@@ -150,7 +152,7 @@ export async function handleOAuthRequest(req: IncomingMessage, res: ServerRespon
       redirect_uris: summarizeUrlList(redirectUris),
     });
     if (redirectUris.length === 0 || redirectUris.some((redirectUri) => !isAllowedRedirect(redirectUri, req))) {
-      oauthError(res, 400, "invalid_redirect_uri", "Every registered redirect_uri must be an allowed ChatGPT callback URL.");
+      oauthError(res, 400, "invalid_redirect_uri", "Every registered redirect_uri must be an allowed Claude or ChatGPT callback URL.");
       return true;
     }
     writeJson(res, {
@@ -449,6 +451,7 @@ function renderAuthorizeForm(
     .map(([key, value]) => `<input type="hidden" name="${escapeHtml(key)}" value="${escapeHtml(value)}" />`)
     .join("\n");
   const appOrigin = publicOrigin(req);
+  const clientLabel = params.redirect_uri === CLAUDE_REDIRECT_URI ? "Claude" : "ChatGPT";
   const html = `<!doctype html>
 <html lang="en">
   <head>
@@ -470,13 +473,13 @@ function renderAuthorizeForm(
   <body>
     <main>
       <h1>Link cronogpt</h1>
-      <p>Enter your private cronogpt link code to let ChatGPT access <code>${escapeHtml(appOrigin)}</code>. This authorizes ChatGPT to use the Cronometer tools exposed by your MCP server.</p>
+      <p>Enter your private cronogpt link code to let ${clientLabel} access <code>${escapeHtml(appOrigin)}</code>. This authorizes ${clientLabel} to use the Cronometer tools exposed by your MCP server.</p>
       ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
       <form method="post" action="/oauth/authorize">
         ${hidden}
         <label for="link_secret">cronogpt link code</label>
         <input id="link_secret" name="link_secret" type="password" autocomplete="one-time-code" required autofocus />
-        <button type="submit">Authorize ChatGPT</button>
+        <button type="submit">Authorize ${clientLabel}</button>
       </form>
     </main>
   </body>
@@ -551,6 +554,7 @@ function isValidPkceVerifier(value: string) {
 }
 
 function isAllowedRedirect(redirectUri: string, req: IncomingMessage) {
+  if (redirectUri === CLAUDE_REDIRECT_URI) return true;
   try {
     const redirect = new URL(redirectUri);
     const chatgptHosts = new Set(["chatgpt.com", "chat.openai.com"]);

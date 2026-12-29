@@ -116,6 +116,33 @@ try {
       });
     </script>
   `);
+  // A reused page must be reloaded before a later diary read, or yesterday's
+  // rows are returned under today's date.
+  const reusePage = await browser.newPage();
+  let documentLoads = 0;
+  await reusePage.route("**/*", (route) => {
+    if (route.request().resourceType() !== "document") return route.abort();
+    documentLoads += 1;
+    return route.fulfill({ contentType: "text/html", body: `
+      <style>button, table, tr, td { display: block; width: 220px; min-height: 20px; }</style>
+      <nav>Dashboard Diary Trends Foods Account Log Out</nav>
+      <main id="diary"><div>Diary</div><button class="diary-date-btn">Today</button>
+      ${["Breakfast", "Lunch", "Dinner", "Snacks", "Supplements"].map((meal) => mealSection(meal, meal === "Breakfast" ? foodRow(`Load ${documentLoads}`, 1) : "")).join("")}
+      </main>` });
+  });
+  const reuseProvider = providerForFixture(reusePage);
+  delete reuseProvider.withPage;
+  delete reuseProvider.openApp;
+  Object.assign(reuseProvider.config, { operationTimeoutMs: 20_000, localChromium: true, storageState: Buffer.from(JSON.stringify({ cookies: [{ name: "x", value: "x", domain: "cronometer.com", path: "/", expires: -1 }], origins: [] })).toString("base64") });
+  reuseProvider.newSession = async () => ({ page: reusePage, context: reusePage.context(), closeContext: false, closeBrowser: false });
+  const reuseReads = [];
+  for (let read = 0; read < 2; read += 1) reuseReads.push(await reuseProvider.listFoodEntries({ date: today }));
+  await reusePage.close();
+  checkFixture("reused page reloads before a later diary read", () => {
+    assert.deepEqual(reuseReads.map((result) => result.status), ["ok", "ok"]);
+    assert.deepEqual(reuseReads.map((result) => result.data.entries[0].name), ["Load 1", "Load 2"]);
+  });
+
   const defaultDateProvider = providerForFixture(page);
   const defaultDateFoodSearch = await defaultDateProvider.openFoodSearchDialog(page);
   const foodOpenedOn = await page.evaluate(() => window.foodOpenedOn);

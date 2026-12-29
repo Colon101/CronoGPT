@@ -282,6 +282,12 @@ const backgroundBrowserJobKeys = new Map<string, string>();
 let cachedLocalSession: BrowserSession | undefined;
 let cachedAccountVerification: { normalizedEmail: string; verifiedAt: number; source: string } | undefined;
 const pagesWithPossibleWrites = new WeakSet<Page>();
+// A reused page keeps its own clock and rows: after midnight its "Today" can
+// still show the previous day, and entries added elsewhere never appear. Diary
+// reads therefore reload a page that an earlier operation already used.
+const DIARY_READ_FEATURES = /^(get_daily_summary|list_food_entries|list_biometrics|list_exercises|list_notes|cronometer_stability_check)$/;
+const pagesUsedByEarlierOperation = new WeakSet<Page>();
+const pagesNeedingDiaryReload = new WeakSet<Page>();
 
 interface StorageStateInfo {
   configured: boolean;
@@ -3775,7 +3781,11 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     const closedFoodDialog = await closeFoodDialog(page, Math.min(this.config.navigationTimeoutMs, 10000)).catch(() => undefined);
     trace?.("open_app_close_food_dialog_done", { closedFoodDialog });
     const targetUrl = `${CRONOMETER_ORIGIN}/${hash}`;
-    // Reuse the already authenticated app document for reads and searches.
+    if (hash === "#diary" && pagesNeedingDiaryReload.has(page)) {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: this.config.navigationTimeoutMs });
+      pagesNeedingDiaryReload.delete(page);
+    }
+    // Reuse the already authenticated app document within one operation.
     // Writes still establish a fresh document in openDiaryForWrite and reload
     // after Save before reporting persisted success.
     trace?.("open_app_reuse_check_start", { sameTargetUrl: page.url() === targetUrl });
@@ -4463,6 +4473,12 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       // A cached page can survive many serialized operations. The possible-
       // write marker is attempt-local evidence, never permanent page state.
       resetPageWriteAttemptMarker(session.page);
+      if (pagesUsedByEarlierOperation.has(session.page) && DIARY_READ_FEATURES.test(feature)) {
+        pagesNeedingDiaryReload.add(session.page);
+      } else {
+        pagesNeedingDiaryReload.delete(session.page);
+      }
+      pagesUsedByEarlierOperation.add(session.page);
       const handlerTimeoutMs = Math.max(1, operationDeadline - Date.now());
       const result = await withTimeoutCleanup(
         handler(session.page),
@@ -4609,6 +4625,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
         args: this.localChromiumArgs(),
         viewport: BROWSER_VIEWPORT,
         locale: "en-US",
+        timezoneId: this.config.timeZone,
         headless: true,
         timeout: this.config.navigationTimeoutMs,
       });
@@ -4637,6 +4654,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       const context = browser.contexts()[0] ?? await browser.newContext({
         viewport: BROWSER_VIEWPORT,
         locale: "en-US",
+        timezoneId: this.config.timeZone,
         storageState: this.storageState(),
       });
       const page = context.pages().find((candidate) => candidate.url().includes("cronometer.com")) ?? context.pages()[0] ?? await context.newPage();
@@ -4651,6 +4669,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       const context = await browser.newContext({
         viewport: BROWSER_VIEWPORT,
         locale: "en-US",
+        timezoneId: this.config.timeZone,
         storageState: this.storageState(),
       });
       const page = await context.newPage();
@@ -4664,6 +4683,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     const context = await browser.newContext({
       viewport: BROWSER_VIEWPORT,
       locale: "en-US",
+      timezoneId: this.config.timeZone,
       storageState: this.storageState(),
     });
     const page = await context.newPage();

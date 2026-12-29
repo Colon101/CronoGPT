@@ -9,7 +9,7 @@ const serverUrl = new URL(
   `https://${process.env.ORACLE_DOMAIN ?? "cronogpt.129-159-156-186.sslip.io"}/mcp`,
 );
 const linkSecret = process.env.CRONOGPT_LINK_SECRET?.trim();
-const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+const redirectUri = process.env.CRONOGPT_OAUTH_SMOKE_REDIRECT_URI?.trim() || "https://claude.ai/api/mcp/auth_callback";
 const requestedScopes = ["cronometer:read", "cronometer:write"];
 const requestedScope = requestedScopes.join(" ");
 const timeoutMs = positiveIntegerEnv("CRONOGPT_OAUTH_SMOKE_TIMEOUT_MS", 30000);
