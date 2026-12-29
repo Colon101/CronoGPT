@@ -57,6 +57,15 @@ Current ChatGPT connector:
 - App ID: `asdk_app_6a2811e26a8481918d4596e042f50718`
 - Status checked in Chrome on 2026-06-09: connected with OAuth
 
+Claude connector (claude.ai web and mobile):
+
+- Add a custom connector at `https://claude.ai/customize/connectors` with the public
+  `/mcp` URL, sign-in method OAuth, and automatic registration (DCR).
+- On the linking page enter `CRONOGPT_LINK_SECRET`, stored in
+  `/opt/cronogpt/secrets/cronogpt.env` on the VM.
+- Only the exact callback `https://claude.ai/api/mcp/auth_callback` is accepted for Claude.
+- Refresh tokens last 180 days; after that, reconnect and enter the link code again.
+
 High-level flow:
 
 1. Create the VM and reserved public IP in Oracle Cloud.
