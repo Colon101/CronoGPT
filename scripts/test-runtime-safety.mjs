@@ -1057,6 +1057,7 @@ try {
   assert.equal(redactedErrorResponse.content[0].text.includes("\u001b["), false);
   assert.equal(redactedErrorResponse.structuredContent.data.endpoint.includes("pass"), false);
   assert.equal(redactedErrorResponse.structuredContent.data.endpoint.includes("secret-value"), false);
+  assert.doesNotMatch(redactedErrorResponse.content[1].text, /super-secret|abc123|user:pass|secret-value/);
   const busyResponse = toMcpToolResponse({
     provider: "browser",
     mode: "browser",
@@ -1078,6 +1079,11 @@ try {
   assert.equal(mockReadResponse.structuredContent.ok, true);
   assert.equal(mockReadResponse.structuredContent.completed, true);
   assert.equal(mockReadResponse.structuredContent.state, "succeeded");
+  assert.deepEqual(
+    JSON.parse(mockReadResponse.content[1].text),
+    JSON.parse(JSON.stringify(mockReadResponse.structuredContent)),
+    "text-only clients such as Claude must receive the data, not only a status line",
+  );
   const mockStabilityResult = await mockProvider.stabilityCheck({ includeFoodSearch: true });
   assert.equal(mockStabilityResult.status, "ok");
   assert.equal(mockStabilityResult.source, "mock-fixture");

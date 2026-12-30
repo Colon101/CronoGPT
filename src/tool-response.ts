@@ -127,24 +127,31 @@ export function toMcpToolResponse(result: ProviderResult) {
       ? `${result.feature} returned ${result.status} from ${result.provider}.`
       : `${result.feature} is ${result.status} on ${result.provider}: ${publicWarning ?? "No details."}`;
 
+  const structuredContent = {
+    ok,
+    completed,
+    intentSatisfied,
+    provider: result.provider,
+    mode: result.mode,
+    feature: result.feature,
+    status: result.status,
+    state,
+    retryable,
+    nextAction,
+    operationId,
+    warning: publicWarning,
+    source: result.source,
+    data: publicData,
+  };
+
   return {
-    structuredContent: {
-      ok,
-      completed,
-      intentSatisfied,
-      provider: result.provider,
-      mode: result.mode,
-      feature: result.feature,
-      status: result.status,
-      state,
-      retryable,
-      nextAction,
-      operationId,
-      warning: publicWarning,
-      source: result.source,
-      data: publicData,
-    },
-    content: [{ type: "text" as const, text }],
+    structuredContent,
+    // Claude only shows the model the text blocks, so the data must be repeated
+    // there. The MCP spec recommends this for tools with structured output.
+    content: [
+      { type: "text" as const, text },
+      { type: "text" as const, text: JSON.stringify(structuredContent) },
+    ],
     isError: result.status === "error",
   };
 }
