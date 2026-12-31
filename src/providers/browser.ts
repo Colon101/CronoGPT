@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page, type Request } from "playwright-core";
+import {
+  dayGainedExactly,
+  observeServerDay,
+  rpcMethod,
+  watchCommit,
+  type AddServingRequest,
+  type CommitWatch,
+  type ServerDay,
+} from "../diary-rpc.js";
 import type {
   BiometricLogInput,
   Capability,
@@ -109,6 +118,8 @@ interface DiaryDateStatus {
   contentTransitionVerified?: boolean;
   freshDocumentReloadVerified?: boolean;
   roundTripVerified?: boolean;
+  /** Exact date and account confirmed by Cronometer's own day request. */
+  serverDayVerified?: boolean;
   warning?: string;
 }
 
@@ -280,7 +291,10 @@ let backgroundBrowserJobSeq = 0;
 const backgroundBrowserJobs = new Map<string, BackgroundBrowserJob>();
 const backgroundBrowserJobKeys = new Map<string, string>();
 let cachedLocalSession: BrowserSession | undefined;
-let cachedAccountVerification: { normalizedEmail: string; verifiedAt: number; source: string } | undefined;
+// userId is learned from Cronometer's own requests while the email check is
+// fresh. A later request by the same id proves the same account without
+// navigating to the account page again.
+let cachedAccountVerification: { normalizedEmail: string; verifiedAt: number; source: string; userId?: string } | undefined;
 const pagesWithPossibleWrites = new WeakSet<Page>();
 // A reused page keeps its own clock and rows: after midnight its "Today" can
 // still show the previous day, and entries added elsewhere never appear. Diary
@@ -1115,9 +1129,14 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     preflightData: ReturnType<typeof foodLogBrowserPreflightData>,
   ): Promise<ProviderResult> {
     const requested = normalizedToFoodInput(normalized, input);
-    const initialDateStatus = await this.openDiaryForWrite(page, normalized.date);
+    const timer = foodLogTimer();
+    const opened = await this.openDiaryForLog(page, normalized.date);
+    const initialDateStatus = opened.dateStatus;
+    timer.mark(opened.day ? "baseline_server_read" : "baseline_reload");
     const beforeDiaryText = await this.visibleText(page).catch(() => "");
-    const beforeSnapshot = initialDateStatus.selected
+    const beforeSnapshot = opened.day
+      ? opened.snapshot
+      : initialDateStatus.selected
       ? await waitForStableDiaryFoodEntries(page, normalized.date, todayIso(this.config.timeZone), 12000, 1000)
       : undefined;
     const beforeDiary = beforeSnapshot?.stable ? beforeSnapshot.diary : undefined;
@@ -1161,6 +1180,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
 
     const foodSearch = await this.searchFoodForLog(page, normalized, requested, input, initialDateStatus);
     const { preview, dateStatus, queryUsed } = foodSearch;
+    timer.mark("search");
     if (!dateStatus.selected) {
       return this.result(
         "log_food",
@@ -1230,6 +1250,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
           browserOpened: true,
           writeAttempted: false,
           queryUsed,
+          timingsMs: timer.finish("not_written"),
           retry: missingFood ? selection.nextStep : retryGuidanceForFoodLog("not_written_ambiguous"),
           nextStep: selection.nextStep,
         },
@@ -1269,6 +1290,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     }
 
     const editor = await waitForUniqueFoodEditor(page, 5000);
+    timer.mark("select");
     if (!editor) {
       return this.result(
         "log_food",
@@ -1289,8 +1311,14 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       );
     }
 
-    await page.waitForTimeout(1000);
-    const identityReadback = await readFoodEditorIdentity(editor, selectedName, selectedSource);
+    // Gram writes are compared with the actual outgoing request before it is
+    // sent. Other units are only visible in the editor, so they keep the delayed
+    // rereads that guard against the editor reverting a value.
+    const gramsRequested = normalized.unit === "g" ? normalized.amount : undefined;
+    const outgoingWriteChecked = Boolean(opened.day && gramsRequested !== undefined && !normalized.timestamp);
+    const amountSettleMs = outgoingWriteChecked ? 50 : 350;
+    const identityReadback = await waitForFoodEditorSettled(page, editor, selectedName, selectedSource, 1000)
+      ?? await readFoodEditorIdentity(editor, selectedName, selectedSource);
     if (!identityReadback.matches) {
       return this.result(
         "log_food",
@@ -1336,12 +1364,13 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       normalized.amount,
       normalized.unit,
       selectedName,
+      amountSettleMs,
     );
     let unitFill = convertedFoodAmount?.converted === true
       ? convertedFoodLogUnitFill(normalized.unit, convertedFoodAmount.currentUnitText ?? "")
       : await fillFoodUnit(page, editor, normalized.unit);
     convertedFoodAmount = unitFill.filled === false
-      ? await convertFoodLogGramAmountForCurrentServingUnit(page, editor, normalized.amount, normalized.unit, selectedName)
+      ? await convertFoodLogGramAmountForCurrentServingUnit(page, editor, normalized.amount, normalized.unit, selectedName, amountSettleMs)
       : convertedFoodAmount;
     if (unitFill.filled === false && convertedFoodAmount?.converted === true) {
       unitFill = convertedFoodLogUnitFill(normalized.unit, convertedFoodAmount.currentUnitText ?? "");
@@ -1368,7 +1397,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     }
     const amountFill = convertedFoodAmount?.converted === true && convertedFoodAmount.amount
       ? convertedFoodAmount.amount
-      : await fillFoodAmount(page, editor, normalized.amount, selectedName);
+      : await fillFoodAmount(page, editor, normalized.amount, selectedName, amountSettleMs);
     if (!amountFill.filled) {
       return this.result(
         "log_food",
@@ -1455,7 +1484,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       }, "The current diary baseline does not match expectedExistingMatchCount. No food was written.");
     }
 
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(outgoingWriteChecked ? 100 : 600);
     const commitEditor = await waitForUniqueFoodEditor(page, 2500);
     const commitMealReadback = commitEditor
       ? await readFoodEditorMeal(commitEditor, normalized.meal)
@@ -1518,8 +1547,26 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       );
     }
 
+    timer.mark("editor");
+    const day = opened.day;
+    const commitWatch = day
+      ? await watchCommit(page, {
+          date: normalized.date,
+          meal: normalized.meal,
+          userId: day.userId,
+          grams: gramsRequested,
+        })
+      : undefined;
     const persisted = await commitAndVerifyPersistedFoodLog({
       page,
+      commitWatch,
+      readServerDay: day && !normalized.timestamp
+        ? async (added) => {
+            const after = await this.readDiaryDayFromServer(page, normalized.date);
+            return after && dayGainedExactly(day, after.day, added) ? after : undefined;
+          }
+        : undefined,
+      mark: timer.mark,
       editor: commitEditor,
       normalized: verifiedLog,
       beforeMatchCount: beforeSelectedMatch?.count,
@@ -1536,7 +1583,21 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
         await this.ensureConfiguredAccount(page, "#diary");
         return this.selectDiaryDate(page, normalized.date);
       },
-    });
+    }).finally(() => commitWatch?.stop());
+    if (!persisted.saved && persisted.blockedReason) {
+      // The page still holds the refused edit. Retire it so it cannot be resent.
+      if (!this.config.remoteWsEndpoint && this.config.reuseLocalBrowser) await this.closeCachedLocalSession();
+      return this.result("log_food", "needs_manual_step", {
+        ...preflightData,
+        input: safeInput(input),
+        selectedName,
+        selectedSource,
+        browserOpened: true,
+        writeAttempted: false,
+        blockedReason: persisted.blockedReason,
+        retry: retryGuidanceForFoodLog("needs_manual_step"),
+      }, `Cronometer was about to save ${persisted.blockedReason}. The request was stopped before it was sent, so no food was written.`);
+    }
     if (!persisted.saved) {
       return this.result(
         "log_food",
@@ -1582,6 +1643,8 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       dateStatus: persistedDateStatus ?? dateStatus,
       preCommitDateStatus: dateStatus,
       persistedStructureVerified,
+      verificationMethod: persisted.verificationMethod,
+      timingsMs: timer.finish(status),
       persistedSnapshot,
       mealNutrition: countVerified ? persistedSnapshot?.diary.mealNutrition?.find((meal) => meal.meal === normalized.meal) : undefined,
       selection,
@@ -3503,7 +3566,8 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     let fallbackResults: SearchResult[] = [];
 
     for (const tab of attempts) {
-      if (tab && !(await clickFoodDialogFilter(page, tab))) continue;
+      const alreadyActive = tab === "All" && foodSearchActivity(page).tab === "ALL";
+      if (tab && !alreadyActive && !(await clickFoodDialogFilter(page, tab))) continue;
 
       const results = await searchCurrentFoodDialog(page, query, limit);
       if (results.length === 0) continue;
@@ -3565,6 +3629,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
           warning: `The proven diary date changed to ${displayedDateLabel || "an unreadable label"} before food search opened. No write was attempted.`,
         };
       }
+      foodSearchActivity(page).tab = undefined;
       const clicked = await clickByText(page, /^FOOD$/i);
       if (!clicked) {
         return {
@@ -3576,6 +3641,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       }
     }
     const ready = await waitForFoodDialogReady(page, Math.min(this.config.navigationTimeoutMs, 12000));
+    if (ready) await waitForFoodSearchIdle(page, 50, 1500);
     return ready
       ? proven
       : {
@@ -3589,6 +3655,106 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     await this.openApp(page, "#diary");
     await this.waitForDiaryText(page).catch(() => undefined);
     return this.selectDiaryDate(page, date);
+  }
+
+  /**
+   * Prefer Cronometer's own exact-date day read for a food log. Anything not
+   * fully proven falls back to the document reload in openDiaryForWrite.
+   */
+  private async openDiaryForLog(page: Page, date: string): Promise<{
+    dateStatus: DiaryDateStatus;
+    day?: ServerDay;
+    snapshot?: StableDiarySnapshot;
+  }> {
+    const onDiary = page.url() === `${CRONOMETER_ORIGIN}/#diary`;
+    const fresh = !page.url().startsWith(CRONOMETER_ORIGIN);
+    if (fresh) {
+      await this.openApp(page, "#diary");
+      await this.waitForDiaryText(page).catch(() => undefined);
+    }
+    if (onDiary || fresh) {
+      let read = await this.readDiaryDayFromServer(page, date).catch(() => undefined);
+      if (!read && await this.reloadSignedInDiary(page).catch(() => false)) {
+        // Typically a page left open overnight, whose "Today" is yesterday.
+        read = await this.readDiaryDayFromServer(page, date).catch(() => undefined);
+      }
+      if (read && this.confirmAccountByUserId(read.day.userId)) {
+        return {
+          ...read,
+          dateStatus: {
+            requestedDate: date,
+            normalizedDate: date,
+            currentDate: todayIso(this.config.timeZone),
+            appliedDate: date,
+            selected: true,
+            strategy: "arrow",
+            displayedDateLabel: read.snapshot.displayedDateLabel,
+            contentTransitionRequired: true,
+            contentTransitionVerified: true,
+            serverDayVerified: true,
+          },
+        };
+      }
+    }
+    return { dateStatus: await this.openDiaryForWrite(page, date) };
+  }
+
+  private async reloadSignedInDiary(page: Page) {
+    await page.reload({ waitUntil: "domcontentloaded", timeout: this.config.navigationTimeoutMs });
+    if (await this.waitForAppOrLogin(page) !== "authenticated") return false;
+    await this.waitForDiaryText(page);
+    return true;
+  }
+
+  /** Leave and re-enter the date so Cronometer must fetch it, then wait for its rows. */
+  private async readDiaryDayFromServer(page: Page, date: string) {
+    const today = todayIso(this.config.timeZone);
+    await dismissCronometerMarketingOverlays(page);
+    const closeDeadline = Date.now() + 600;
+    while (await foodDialogIsOpen(page)) {
+      if (Date.now() >= closeDeadline) return undefined;
+      await page.waitForTimeout(40);
+    }
+    const shown = diaryDateLabelToIso(await readDiaryDateLabel(page), today);
+    if (!shown) return undefined;
+    const distance = daysBetweenIso(shown, date);
+    if (Math.abs(distance) > 7) return undefined;
+    const steps = distance === 0 ? [-1, 1] : Array.from({ length: Math.abs(distance) }, () => Math.sign(distance));
+
+    let position = shown;
+    let day: ServerDay | undefined;
+    let snapshot: StableDiarySnapshot | undefined;
+    for (const step of steps) {
+      position = addDaysIso(position, step);
+      const answer = observeServerDay(page, position, 2500);
+      const arrow = page.locator(step < 0 ? ".diary-date-previous:visible" : ".diary-date-next:visible").first();
+      if (!(await arrow.click({ timeout: 1500 }).then(() => true).catch(() => false))) return undefined;
+      day = await answer;
+      if (!day) return undefined;
+      // Food names can arrive after the day itself. Leaving before the rows are
+      // drawn lets that late answer disturb the next date's table.
+      snapshot = await waitForRenderedServerDay(page, day, today, 3000);
+      if (!snapshot) return undefined;
+    }
+    return day && snapshot && day.date === date ? { day, snapshot } : undefined;
+  }
+
+  private confirmAccountByUserId(userId: string) {
+    const expectedEmail = normalizeEmail(this.config.email);
+    if (!expectedEmail) return true;
+    const cached = cachedAccountVerification;
+    if (cached?.normalizedEmail !== expectedEmail) return false;
+    if (cached.userId === undefined) {
+      if (Date.now() - cached.verifiedAt >= ACCOUNT_VERIFICATION_TTL_MS) return false;
+      cached.userId = userId;
+      return true;
+    }
+    if (cached.userId !== userId) {
+      cachedAccountVerification = undefined;
+      return false;
+    }
+    cached.verifiedAt = Date.now();
+    return true;
   }
 
   /**
@@ -3876,6 +4042,13 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
     const currentText = await this.visibleText(page).catch(() => "");
     if (textHasEmail(currentText, expectedEmail)) {
       cachedAccountVerification = { normalizedEmail: expectedEmail, verifiedAt: Date.now(), source: "current-session" };
+      return;
+    }
+    // Cronometer names the signed-in account when the app document starts. It is
+    // the same server answer the account page renders, without a detour there.
+    const signedInEmails = await signedInAccountEmails(page);
+    if (signedInEmails.length === 1 && signedInEmails[0] === expectedEmail) {
+      cachedAccountVerification = { normalizedEmail: expectedEmail, verifiedAt: Date.now(), source: "authenticate-response" };
       return;
     }
     const visibleEmails = extractEmails(currentText);
@@ -4350,7 +4523,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
           ? "Background Cronometer browser job failed before any write attempt."
           : "Background Cronometer browser job failed without proving whether a write occurred. Inspect the diary before retrying."), "browser");
       }
-      await delay(500);
+      await delay(50);
     }
 
     const job = backgroundBrowserJobs.get(jobId);
@@ -5547,6 +5720,7 @@ function compactNestedProviderResult(value: unknown) {
 }
 
 async function blockHeavyBrowserAssets(page: Page) {
+  watchAuthentication(page);
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     const resourceType = route.request().resourceType();
@@ -6327,7 +6501,61 @@ async function waitForStableDiaryFoodEntries(
   };
 }
 
+type StableDiarySnapshot = Extract<Awaited<ReturnType<typeof waitForStableDiaryFoodEntries>>, { stable: true }>;
+
+/** The table is settled when it shows exactly the servings the server returned. */
+async function waitForRenderedServerDay(
+  page: Page,
+  day: ServerDay,
+  currentDate: string,
+  timeoutMs: number,
+): Promise<StableDiarySnapshot | undefined> {
+  const startedAt = Date.now();
+  let lastKey = "";
+  while (Date.now() - startedAt < timeoutMs) {
+    const displayedDateLabel = await readDiaryDateLabel(page);
+    const diary = await extractDiaryFoodEntries(page).catch(() => ({ mealSections: [] as string[], entries: [] as DiaryFoodEntry[] }));
+    const matchesServer = diaryDateLabelMatches(displayedDateLabel, day.date, currentDate)
+      && FOOD_LOG_MEALS.every((meal) => {
+        const rows = diary.entries.filter((entry) => entry.meal === meal);
+        const servings = day.servings.filter((serving) => serving.meal === meal);
+        const rowGrams = rows.filter((row) => row.unit === "g").map((row) => row.amount ?? Number.NaN);
+        return diary.mealSections.includes(meal)
+          && rows.length === servings.length
+          && rowGrams.every((grams) => servings.some((serving) => Math.abs(serving.grams - grams) <= 0.01));
+      });
+    const key = matchesServer ? JSON.stringify(diary) : "";
+    if (key && key === lastKey) {
+      return { stable: true, expectedDate: day.date, displayedDateLabel, stableForMs: Date.now() - startedAt, identicalSamples: 2, diary };
+    }
+    lastKey = key;
+    await page.waitForTimeout(50);
+  }
+  return undefined;
+}
+
+function foodLogTimer() {
+  const startedAt = Date.now();
+  let previous = startedAt;
+  const stages: Record<string, number> = {};
+  return {
+    mark: (stage: string) => {
+      const now = Date.now();
+      stages[stage] = now - previous;
+      previous = now;
+    },
+    finish: (status: string) => {
+      const timings = { ...stages, total: Date.now() - startedAt };
+      console.log(JSON.stringify({ feature: "log_food", status, timingsMs: timings }));
+      return timings;
+    },
+  };
+}
+
 interface PersistedFoodLogVerificationOptions {
+  commitWatch?: CommitWatch;
+  readServerDay?: (added: AddServingRequest) => Promise<{ day: ServerDay; snapshot: StableDiarySnapshot } | undefined>;
+  mark?: (stage: string) => void;
   page: Page;
   editor: ReturnType<Page["locator"]>;
   normalized: NormalizedFoodLog;
@@ -6355,6 +6583,9 @@ async function commitAndVerifyPersistedFoodLog(options: PersistedFoodLogVerifica
     timeZone,
     navigationTimeoutMs,
     selectDiaryDate,
+    commitWatch,
+    readServerDay,
+    mark,
     settleMs = 4000,
     postReloadMs = 1200,
     stableForMs = 2500,
@@ -6366,37 +6597,76 @@ async function commitAndVerifyPersistedFoodLog(options: PersistedFoodLogVerifica
   if (!saved) {
     return {
       saved: false as const,
+      blockedReason: undefined,
       persistedStructureVerified: false,
       timestampPersistenceVerified: !normalized.timestamp,
       countVerified: false,
     };
   }
 
-  // Cronometer may briefly render the editor's draft as an optimistic diary
-  // row. Only a full reload plus repeated, exact structured reads can turn a
-  // possible write into a reported success.
-  await page.waitForTimeout(settleMs);
+  const acknowledged = await commitWatch?.acknowledged(8000) ?? false;
+  mark?.("save_request");
+  const blockedReason = commitWatch?.blocked();
+  if (blockedReason) {
+    return {
+      saved: false as const,
+      blockedReason,
+      persistedStructureVerified: false,
+      timestampPersistenceVerified: !normalized.timestamp,
+      countVerified: false,
+    };
+  }
+
   let persistedDateStatus: DiaryDateStatus | undefined;
   let persistedSnapshot: Awaited<ReturnType<typeof waitForStableDiaryFoodEntries>> | undefined;
   let persistenceWarning: string | undefined;
-  try {
-    await page.reload({ waitUntil: "domcontentloaded", timeout: navigationTimeoutMs });
-    await page.waitForTimeout(postReloadMs);
-    persistedDateStatus = await selectDiaryDate();
-    if (persistedDateStatus.selected) {
-      persistedSnapshot = await waitForStableDiaryFoodEntries(
-        page,
-        normalized.date,
-        todayIso(timeZone),
-        snapshotTimeoutMs,
-        stableForMs,
-      );
-    } else {
-      persistenceWarning = persistedDateStatus.warning;
+  let verificationMethod: "server_day_read" | "document_reload" = "document_reload";
+
+  // Fast evidence: the server acknowledged this exact write, a later read of
+  // the same date gained exactly that one serving, and the table shows it.
+  const added = commitWatch?.added();
+  const serverRead = acknowledged && added && readServerDay
+    ? await readServerDay(added).catch(() => undefined)
+    : undefined;
+  if (serverRead && beforeMatchCount !== undefined
+    && foodLogCountDelta(beforeMatchCount, matchFoodLogInDiaryEntries(serverRead.snapshot.diary.entries, normalized).count).verified) {
+    verificationMethod = "server_day_read";
+    persistedSnapshot = serverRead.snapshot;
+    persistedDateStatus = {
+      requestedDate: normalized.date,
+      normalizedDate: normalized.date,
+      currentDate: todayIso(timeZone),
+      appliedDate: normalized.date,
+      selected: true,
+      strategy: "arrow",
+      displayedDateLabel: serverRead.snapshot.displayedDateLabel,
+      serverDayVerified: true,
+    };
+  } else {
+    // Cronometer may briefly render the editor's draft as an optimistic diary
+    // row. Only a full reload plus repeated, exact structured reads can turn a
+    // possible write into a reported success.
+    await page.waitForTimeout(acknowledged ? 0 : settleMs);
+    try {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: navigationTimeoutMs });
+      await page.waitForTimeout(postReloadMs);
+      persistedDateStatus = await selectDiaryDate();
+      if (persistedDateStatus.selected) {
+        persistedSnapshot = await waitForStableDiaryFoodEntries(
+          page,
+          normalized.date,
+          todayIso(timeZone),
+          snapshotTimeoutMs,
+          stableForMs,
+        );
+      } else {
+        persistenceWarning = persistedDateStatus.warning;
+      }
+    } catch (error) {
+      persistenceWarning = error instanceof Error ? error.message : "Cronometer failed during the persisted diary reload.";
     }
-  } catch (error) {
-    persistenceWarning = error instanceof Error ? error.message : "Cronometer failed during the persisted diary reload.";
   }
+  mark?.("verify");
 
   const afterDiary = persistedSnapshot?.stable ? persistedSnapshot.diary : undefined;
   const afterText = afterDiary ? JSON.stringify(afterDiary.entries) : "";
@@ -6425,6 +6695,7 @@ async function commitAndVerifyPersistedFoodLog(options: PersistedFoodLogVerifica
 
   return {
     saved: true as const,
+    verificationMethod,
     persistedDateStatus,
     persistedSnapshot,
     persistenceWarning,
@@ -7066,7 +7337,8 @@ async function closeFoodDialog(page: Page, navigationTimeoutMs = 10000, reloadFa
   }
 
   await page.keyboard.press("Escape").catch(() => undefined);
-  await page.waitForTimeout(350);
+  const escapeDeadline = Date.now() + 350;
+  while (Date.now() < escapeDeadline && await foodDialogIsOpen(page)) await page.waitForTimeout(50);
   if (!(await foodDialogIsOpen(page))) {
     return { closed: true as const, strategy: "escape" as const };
   }
@@ -7094,7 +7366,7 @@ async function waitForFoodDialogReady(page: Page, timeoutMs: number) {
     const text = await dialog.innerText({ timeout: 1000 }).catch(() => "");
     sawFoodDialog ||= /\b(Add Food to Diary|Description\s+Source|SEARCH)\b/i.test(text);
     if (sawFoodDialog && !/Loading(?:\.\.\.)?/i.test(text)) return true;
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(50);
   }
 
   return sawFoodDialog;
@@ -7177,8 +7449,9 @@ async function clickFoodDialogFilter(page: Page, label: string) {
     for (let index = 0; index < Math.min(count, 8); index += 1) {
       const item = candidate.nth(index);
       if (!(await item.isVisible().catch(() => false))) continue;
+      foodSearchActivity(page);
       await item.click().catch(() => undefined);
-      await page.waitForTimeout(500);
+      await waitForFoodSearchIdle(page, 150, 1500);
       await waitForFoodDialogReady(page, 5000).catch(() => false);
       return true;
     }
@@ -7186,8 +7459,9 @@ async function clickFoodDialogFilter(page: Page, label: string) {
 
   const box = await foodDialogFilterClickBox(page, label);
   if (!box) return false;
+  foodSearchActivity(page);
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await page.waitForTimeout(500);
+  await waitForFoodSearchIdle(page, 150, 1500);
   await waitForFoodDialogReady(page, 5000).catch(() => false);
   return true;
 }
@@ -7253,6 +7527,11 @@ async function searchCurrentFoodDialog(page: Page, query: string, limit: number)
   if (searchButtonCount !== 1 || !(await searchButton.isVisible().catch(() => false))) {
     throw new Error(`Cronometer food search exposed ${searchButtonCount} exact SEARCH buttons; expected one.`);
   }
+  // Let the dialog's own opening search finish first so its late answer cannot
+  // be mistaken for, or replace, the answer to this query.
+  await waitForFoodSearchIdle(page, 0, 1500);
+  const activity = foodSearchActivity(page);
+  activity.answered = 0;
   await searchButton.click();
   await waitForFoodSearchSettle(page, previousKey, Math.min(limit, 5), 2600);
 
@@ -7272,19 +7551,80 @@ export async function __searchCurrentFoodDialogForTests(page: Page, query: strin
   return searchCurrentFoodDialog(page, query, limit);
 }
 
-async function waitForFoodSearchSettle(page: Page, previousKey: string, limit: number, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs;
-  await page.waitForTimeout(350);
-  let latestResults: SearchResult[] = [];
+const latestAuthentication = new WeakMap<Page, Promise<string>>();
 
-  while (Date.now() < deadline) {
-    latestResults = await collectFoodSearchResults(page, limit).catch(() => latestResults);
-    const latestKey = foodResultsKey(latestResults);
-    if (latestResults.length > 0 && latestKey !== previousKey) return;
+function watchAuthentication(page: Page) {
+  if (latestAuthentication.has(page)) return;
+  latestAuthentication.set(page, Promise.resolve(""));
+  page.on("response", (response) => {
+    if (rpcMethod(response.request().postData()) !== "authenticate") return;
+    latestAuthentication.set(page, response.text().then((body) => (body.startsWith("//OK") ? body : ""), () => ""));
+  });
+}
+
+async function signedInAccountEmails(page: Page) {
+  const body = await latestAuthentication.get(page);
+  return extractEmails(body ?? "");
+}
+
+interface FoodSearchActivity {
+  pending: Set<Request>;
+  answered: number;
+  /** The result tab named by Cronometer's latest search request. */
+  tab?: string;
+}
+
+const foodSearchActivities = new WeakMap<Page, FoodSearchActivity>();
+
+function foodSearchActivity(page: Page): FoodSearchActivity {
+  const existing = foodSearchActivities.get(page);
+  if (existing) return existing;
+  const activity: FoodSearchActivity = { pending: new Set(), answered: 0 };
+  foodSearchActivities.set(page, activity);
+  page.on("request", (request) => {
+    if (!/\/food-search\//.test(request.url())) return;
+    activity.pending.add(request);
+    activity.tab = new URL(request.url()).searchParams.get("selectedTab") ?? undefined;
+  });
+  const finished = (request: Request) => {
+    if (activity.pending.delete(request)) activity.answered += 1;
+  };
+  page.on("requestfinished", finished);
+  page.on("requestfailed", finished);
+  return activity;
+}
+
+async function waitForFoodSearchIdle(page: Page, minimumMs: number, timeoutMs: number) {
+  const activity = foodSearchActivity(page);
+  const startedAt = Date.now();
+  if (minimumMs > 0) await page.waitForTimeout(minimumMs);
+  while (activity.pending.size > 0 && Date.now() - startedAt < timeoutMs) await page.waitForTimeout(25);
+}
+
+async function waitForFoodSearchSettle(page: Page, previousKey: string, limit: number, timeoutMs: number) {
+  const activity = foodSearchActivity(page);
+  const startedAt = Date.now();
+  let answeredAt = 0;
+  let lastKey: string | undefined;
+
+  while (Date.now() - startedAt < timeoutMs) {
+    await page.waitForTimeout(50);
+    if (activity.pending.size > 0) continue;
+    if (activity.answered > 0) answeredAt ||= Date.now();
+    // Without an observed request, keep the original minimum wait.
+    else if (Date.now() - startedAt < 350) continue;
+
+    const results = await collectFoodSearchResults(page, limit).catch(() => []);
+    const key = foodResultsKey(results);
+    const settled = key === lastKey;
+    lastKey = key;
+    if (!settled) continue;
+    if (results.length > 0 && key !== previousKey) return;
+    // The server answered but the list did not change: same results or none.
+    if (answeredAt && Date.now() - answeredAt >= 400) return;
 
     const dialogText = await activeDialog(page).innerText({ timeout: 500 }).catch(() => "");
     if (/\b(no results|no foods found|did not match|nothing found)\b/i.test(dialogText)) return;
-    await page.waitForTimeout(150);
   }
 }
 
@@ -7306,15 +7646,14 @@ async function foodSearchBox(page: Page) {
 async function clickFoodSearchResult(page: Page, selectedName: string, selectedSource?: string) {
   const dialog = activeDialog(page);
   const rows = dialog.locator("tr:visible");
-  const count = await rows.count().catch(() => 0);
   const matchingRows: Array<ReturnType<Page["locator"]>> = [];
-  for (let index = 0; index < count; index += 1) {
-    const row = rows.nth(index);
-    const parsed = parseFoodRowText(await row.innerText().catch(() => ""));
+  // One read for the whole table: a search can return 250 rows.
+  for (const [index, text] of (await rows.allInnerTexts().catch(() => [])).entries()) {
+    const parsed = parseFoodRowText(text);
     if (!parsed) continue;
     if (normalizeFoodName(parsed.name) !== normalizeFoodName(selectedName)) continue;
     if (selectedSource && normalizeSource(parsed.source) !== normalizeSource(selectedSource)) continue;
-    matchingRows.push(row);
+    matchingRows.push(rows.nth(index));
   }
   if (matchingRows.length === 1) {
     const row = matchingRows[0];
@@ -7359,7 +7698,7 @@ export async function __clickFoodSearchResultForTests(page: Page, selectedName: 
   return clickFoodSearchResult(page, selectedName, selectedSource);
 }
 
-async function fillFoodAmount(page: Page, editor: ReturnType<Page["locator"]>, amount?: number, selectedName?: string) {
+async function fillFoodAmount(page: Page, editor: ReturnType<Page["locator"]>, amount?: number, selectedName?: string, settleMs = 350) {
   if (amount === undefined) return { filled: true as const, skipped: true as const };
   const textBoxes = editor.locator("input.text-box:visible");
   const count = await textBoxes.count().catch(() => 0);
@@ -7386,7 +7725,7 @@ async function fillFoodAmount(page: Page, editor: ReturnType<Page["locator"]>, a
       warning: `Food amount could not be entered with required real keyboard and blur events: ${error instanceof Error ? error.message : "interaction failed"}. No food was written.`,
     };
   }
-  await page.waitForTimeout(350);
+  await page.waitForTimeout(settleMs);
   const actualValue = await input.inputValue().catch(() => "");
   const blurred = await input.evaluate((element) => document.activeElement !== element).catch(() => false);
   if (!numericInputMatches(actualValue, amount) || !blurred) {
@@ -7862,13 +8201,13 @@ async function foodLogVisibleServingUnitText(editor: ReturnType<Page["locator"]>
   }, selectedName).catch(() => "");
 }
 
-async function convertFoodLogGramAmountForCurrentServingUnit(page: Page, editor: ReturnType<Page["locator"]>, amount?: number, unit?: string, selectedName?: string) {
+async function convertFoodLogGramAmountForCurrentServingUnit(page: Page, editor: ReturnType<Page["locator"]>, amount?: number, unit?: string, selectedName?: string, settleMs?: number) {
   if (amount === undefined || unit?.trim().toLowerCase() !== "g") return undefined;
   const unitText = await currentFoodLogUnitText(editor, selectedName);
   const gramsPerServing = gramsPerServingUnit(unitText);
   if (!gramsPerServing) return { converted: false, unitText, warning: "Current food log serving unit does not expose a gram weight for conversion." };
   const convertedAmount = Number((amount / gramsPerServing).toFixed(6));
-  const filled = await fillFoodAmount(page, editor, convertedAmount, selectedName);
+  const filled = await fillFoodAmount(page, editor, convertedAmount, selectedName, settleMs);
   return {
     converted: filled?.filled === true,
     originalAmount: amount,
@@ -10022,6 +10361,28 @@ export async function __readFoodEditorIdentityForTests(
   expectedSource?: string,
 ) {
   return readFoodEditorIdentity(page.locator(editorSelector).first(), expectedName, expectedSource);
+}
+
+/** Wait for the food's own name, default amount and unit to load and hold still. */
+async function waitForFoodEditorSettled(
+  page: Page,
+  editor: ReturnType<Page["locator"]>,
+  expectedName: string,
+  expectedSource: string | undefined,
+  timeoutMs: number,
+) {
+  const deadline = Date.now() + timeoutMs;
+  let lastKey = "";
+  while (Date.now() < deadline) {
+    const identity = await readFoodEditorIdentity(editor, expectedName, expectedSource);
+    const amount = await editor.locator("input.text-box:visible").last().inputValue({ timeout: 100 }).catch(() => "");
+    const unit = await currentFoodLogUnitText(editor, expectedName);
+    const key = identity.matches && amount.trim() && unit.trim() ? `${amount}|${unit}` : "";
+    if (key && key === lastKey) return identity;
+    lastKey = key;
+    await page.waitForTimeout(100);
+  }
+  return undefined;
 }
 
 async function readFoodEditorAmount(editor: ReturnType<Page["locator"]>, expectedAmount?: number) {
