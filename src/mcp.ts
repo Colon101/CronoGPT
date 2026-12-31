@@ -37,7 +37,7 @@ import {
 } from "./oauth.js";
 
 export const MCP_PATH = "/mcp";
-export const MCP_SERVER_VERSION = "0.1.36";
+export const MCP_SERVER_VERSION = "0.1.37";
 export const WIDGET_URI = `ui://widget/cronometer-dashboard-v${MCP_SERVER_VERSION}.html`;
 
 const widgetHtml = readFileSync(new URL("../public/cronometer-widget.html", import.meta.url), "utf8")
@@ -1038,12 +1038,12 @@ export function createCronoServer(options: { grantedScopes?: readonly string[]; 
   register(
     "delete_custom_food",
     "Delete custom food",
-    "Deletes one existing Cronometer custom food by exact name; include foodId to disambiguate duplicate names. Requires confirmed=true and confirmName matching the selected food name.",
+    "Removes one existing Cronometer custom food by exact name; include foodId to disambiguate duplicate names. Cronometer usually offers only Retire, which hides the food from lists and search but keeps diary history; the result then says retired, not deleted. Requires confirmed=true and confirmName matching the selected food name.",
     {
       foodId: z.string().optional(),
       name: z.string().min(1).describe("Exact current custom food name. If duplicate names exist, also pass foodId from list_custom_foods."),
       confirmName: z.string().optional(),
-      ifUsed: z.enum(["stop", "retire", "force"]).optional().describe("Defaults to stop. Use retire to click Cronometer's native Retire action if old diary entries use this food; use force only after explicit user approval."),
+      ifUsed: z.enum(["stop", "retire", "force"]).optional().describe("Defaults to retire: when Cronometer will not delete the food, retire it instead. Use stop to change nothing in that case; use force only after explicit user approval."),
       dryRun: z.boolean().optional(),
       confirmed: z.boolean().optional(),
       waitForCompletionSeconds: z.number().int().min(0).max(600).optional().describe("Defaults to a server-chosen wait window for confirmed deletes. Use 0 to return immediately after accepting the background job."),

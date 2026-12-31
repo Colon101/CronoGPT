@@ -2563,7 +2563,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
         foodId: input.foodId,
         name: input.name,
         confirmName: input.confirmName,
-        ifUsed: input.ifUsed ?? "stop",
+        ifUsed: input.ifUsed ?? "retire",
       });
       const accepted = this.startBackgroundBrowserJob(
         "delete_custom_food",
@@ -2582,7 +2582,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
 
   private async runDeleteCustomFood(input: CustomFoodDeleteInput & { confirmed?: boolean }) {
     const confirmedWrite = shouldRunConfirmedWrite(input, this.config.writeEnabled);
-    const ifUsed = input.ifUsed ?? "stop";
+    const ifUsed = input.ifUsed ?? "retire";
     return this.withPage("delete_custom_food", async (page) => {
       await this.openApp(page, "#custom-foods");
       const resolved = await resolveCustomFoodTargets(page, input, { maxDetails: 25, timeoutMs: this.config.navigationTimeoutMs });
@@ -2612,7 +2612,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
           target,
           reason: writeGateReason(input, this.config.writeEnabled),
           ifUsed,
-          nextStep: "Review the target food, then call with confirmed=true and the same confirmName to delete it. If old diary entries may depend on it, use retire_custom_food or ifUsed='retire'.",
+          nextStep: "Review the target food, then call with confirmed=true and the same confirmName to remove it. When Cronometer offers only Retire, the food is retired (hidden from lists and search) instead of deleted.",
         });
       }
 
@@ -2630,8 +2630,38 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
       }
       await page.waitForTimeout(500);
       markPageWriteAttempted(page);
-      const deleteClicked = await clickByText(page, /^(DELETE|DELETE FOOD|DELETE \/ RETIRE FOOD(?:\.\.\.)?|REMOVE)$/i);
+      const deleteClicked = await clickByText(page, /^(DELETE|DELETE FOOD(?:\.\.\.)?|DELETE \/ RETIRE FOOD(?:\.\.\.)?|REMOVE)$/i);
       if (!deleteClicked) {
+        const retirement = await retireOpenFoodNatively(page, target.name, ifUsed !== "stop");
+        if (retirement.confirmed) {
+          await page.waitForTimeout(1200);
+          await dismissSavedItemSuccessNotice(page);
+          const removal = await waitForCustomFoodGone(page, target, this.config.navigationTimeoutMs);
+          return this.result("delete_custom_food", removal.gone ? "ok" : "possibly_written_verify_failed", {
+            deleted: false,
+            retired: removal.gone,
+            action: "retired",
+            target,
+            retirement,
+            verification: removal,
+          }, removal.gone
+            ? "Retired, not deleted: Cronometer offers no permanent delete for this custom food. It is now hidden from the custom food list, and existing diary entries and recipes are unchanged."
+            : "Retire was confirmed, but the exact custom food still resolved from the Custom Foods list afterward.");
+        }
+        if (retirement.offered) {
+          return this.result("delete_custom_food", "needs_manual_step", {
+            input: safeInput(input),
+            target,
+            writeAttempted: false,
+            deleteClicked: false,
+            retirement,
+            nextStep: ifUsed === "stop"
+              ? "Call delete_custom_food with ifUsed='retire' to hide this food while keeping existing diary entries and recipes."
+              : "Inspect the food in Cronometer before retrying.",
+          }, ifUsed === "stop"
+            ? "Cronometer offers only Retire for this custom food, not Delete, and ifUsed='stop' was requested. Nothing was changed."
+            : "Cronometer's Retire confirmation did not name exactly this custom food, so nothing was changed.");
+        }
         return this.result("delete_custom_food", "needs_manual_step", {
           input: safeInput(input),
           target,
@@ -2647,7 +2677,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
           input: safeInput(input),
           target,
           deleteConfirmation: confirmation,
-          nextStep: "Cronometer warned that this food may be used by existing entries. Use retire_custom_food, or call delete_custom_food with ifUsed='force' only after explicit approval.",
+          nextStep: "Cronometer warned that this food may be used by existing entries. Call delete_custom_food with ifUsed='retire' to hide it while keeping that history, or ifUsed='force' only after explicit approval.",
         }, "Cronometer showed a dependency warning, so deletion was stopped.");
       }
 
@@ -5047,6 +5077,37 @@ async function dismissSavedItemSuccessNotice(page: Page) {
 
 export async function __dismissSavedItemSuccessNoticeForTests(page: Page) {
   return dismissSavedItemSuccessNotice(page);
+}
+
+/**
+ * Cronometer's food menu offers "Retire Food..." where it used to offer Delete.
+ * Retiring asks a plain Yes/No question that quotes the food's name.
+ */
+async function retireOpenFoodNatively(page: Page, name: string, allowed: boolean) {
+  const outcome = { offered: false, confirmed: false, dialogText: undefined as string | undefined };
+  const menuItem = page.locator(".popup-menu-item:visible").filter({ hasText: /^\s*RETIRE FOOD(?:\.\.\.|…)?\s*$/i });
+  if (await menuItem.count() !== 1) return outcome;
+  outcome.offered = true;
+  if (!allowed) {
+    await page.keyboard.press("Escape");
+    return outcome;
+  }
+  await menuItem.click({ timeout: 3000 });
+  const dialog = page.getByRole("dialog").filter({ hasText: /Retire Food\?/i });
+  await dialog.first().waitFor({ state: "visible", timeout: 5000 }).catch(() => undefined);
+  if (await dialog.count() !== 1) return outcome;
+  outcome.dialogText = compactText(await dialog.innerText(), 2000);
+  const quotedName = outcome.dialogText.match(/Retire\s+[“"'](.+)[”"']\?\s+This hides it/i)?.[1];
+  const yes = dialog.getByRole("button", { name: /^\s*YES\s*$/i });
+  if (!quotedName || normalizeCustomFoodName(quotedName) !== normalizeCustomFoodName(name) || await yes.count() !== 1) {
+    await cancelVisibleDialog(page, dialog);
+    return outcome;
+  }
+  markPageWriteAttempted(page);
+  await yes.click({ timeout: 3000 });
+  await dialog.waitFor({ state: "hidden", timeout: 5000 }).catch(() => undefined);
+  outcome.confirmed = true;
+  return outcome;
 }
 
 interface DeleteConfirmationOutcome {
@@ -9588,7 +9649,10 @@ async function resolveCustomFoodTargets(
     if (selector.name && detail.name.toLowerCase() !== selector.name.toLowerCase()) return false;
     return Boolean(selector.foodId || selector.name);
   });
-  if (targets.length === 0 && query) {
+  // A same-named food whose own ID was read and rejected is a different food,
+  // so it must never stand in for the requested ID.
+  const rejectedById = Boolean(selector.foodId) && details.some((detail) => detail.foodId && detail.foodId !== selector.foodId);
+  if (targets.length === 0 && query && !rejectedById) {
     const exactVisibleTargets = exactCustomItemTargets(names, query);
     if (exactVisibleTargets.length === 1) {
       return {

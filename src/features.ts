@@ -240,7 +240,7 @@ export const FEATURE_DEFINITIONS: FeatureDefinition[] = [
     title: "Delete custom food",
     preferredBackend: "browser",
     supportedModes: ["mock"],
-    notes: "Destructive cleanup for one exact custom food; stops on dependency warnings unless force is explicitly requested.",
+    notes: "Cleanup for one exact custom food; deletes when Cronometer allows it, otherwise uses its native Retire action and reports the food as retired.",
   },
   {
     id: "retire_custom_food",
