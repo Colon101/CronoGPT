@@ -426,6 +426,7 @@ export interface CustomFoodListInput {
   query?: string;
   includeDetails?: boolean;
   maxDetails?: number;
+  detailsOffset?: number;
 }
 
 export interface CustomFoodUpdateInput extends CustomFoodSelectorInput {

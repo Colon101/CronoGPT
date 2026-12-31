@@ -733,4 +733,24 @@ const actualAmbiguity=chooseFoodLogResult({query:"protein bar"},[
 assert.equal(actualAmbiguity.result,undefined);
 assert.notEqual(actualAmbiguity.missingRequestedFood,true,"multiple actual protein bars remain a choice, not a missing food");
 
+// A barcode never resembles a food name, so one result is the match itself.
+const barcodeFood={name:"Today protein, peanut butter",source:"Custom",raw:"Today protein, peanut butter Custom"};
+const otherBarcodeFood={name:"Other protein bar",source:"CRDB",raw:"Other protein bar CRDB"};
+for (const query of ["7290117384572","7290107951104","7290117384589"]) {
+  const match=chooseFoodLogResult({query},[barcodeFood]);
+  assert.equal(match.result?.name,barcodeFood.name);
+  assert.equal(match.confidence.highConfidence,true);
+  assert.notEqual(match.missingRequestedFood,true);
+  for (const results of [[barcodeFood,otherBarcodeFood],[barcodeFood,barcodeFood]]) {
+    const several=chooseFoodLogResult({query},results);
+    assert.equal(several.result,undefined,"several foods for one barcode stay ambiguous");
+    assert.equal(several.confidence.highConfidence,false);
+    assert.notEqual(several.missingRequestedFood,true);
+  }
+}
+for (const query of ["7290117384573","12345","protein 7290117384572"]) {
+  assert.equal(chooseFoodLogResult({query},[otherBarcodeFood]).result,undefined,query+" is not a valid barcode");
+}
+assert.equal(chooseFoodLogResult({query:"7290117384572"},[]).missingRequestedFood,true);
+
 console.log("food logic checks passed");

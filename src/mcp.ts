@@ -37,7 +37,7 @@ import {
 } from "./oauth.js";
 
 export const MCP_PATH = "/mcp";
-export const MCP_SERVER_VERSION = "0.1.37";
+export const MCP_SERVER_VERSION = "0.1.38";
 export const WIDGET_URI = `ui://widget/cronometer-dashboard-v${MCP_SERVER_VERSION}.html`;
 
 const widgetHtml = readFileSync(new URL("../public/cronometer-widget.html", import.meta.url), "utf8")
@@ -991,6 +991,7 @@ export function createCronoServer(options: { grantedScopes?: readonly string[]; 
       query: z.string().optional(),
       includeDetails: z.boolean().optional(),
       maxDetails: z.number().int().nonnegative().max(25).optional(),
+      detailsOffset: z.number().int().nonnegative().optional().describe("To read more details, repeat the same call with nextDetailsOffset from the previous result."),
     },
     { readOnlyHint: true, openWorldHint: false },
     async (args) => toMcpToolResponse(await provider.listCustomFoods(args as never)),
