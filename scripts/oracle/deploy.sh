@@ -8,6 +8,7 @@ ORACLE_USER="${ORACLE_USER:-ubuntu}"
 SSH_TARGET="${ORACLE_USER}@${ORACLE_HOST}"
 SSH_ARGS=()
 RSYNC_SSH="ssh"
+REMOTE_CADDYFILE=/opt/cronogpt/app/deploy/oracle/Caddyfile
 if [[ -n "${ORACLE_SSH_KEY:-}" ]]; then
   SSH_ARGS=(-i "$ORACLE_SSH_KEY")
   RSYNC_SSH="ssh -i $ORACLE_SSH_KEY"
@@ -17,6 +18,7 @@ sync_app_source() {
   if command -v rsync >/dev/null 2>&1; then
     rsync -az --delete \
       --exclude-from=.dockerignore \
+      --exclude=/deploy/oracle/Caddyfile \
       -e "$RSYNC_SSH" \
       ./ "$SSH_TARGET:/opt/cronogpt/app/"
     return
@@ -30,6 +32,19 @@ sync_app_source() {
       done \
     | tar --null --files-from=- -czf - \
     | ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "tar -xzf - -C /opt/cronogpt/app"
+}
+
+# Other apps on this VM keep their routes in the same Caddyfile, between "# BEGIN <app>" and "# END <app>".
+read_shared_routes() {
+  ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "if [ -f $REMOTE_CADDYFILE ]; then sed -n '/^# BEGIN /,/^# END /p' $REMOTE_CADDYFILE; fi"
+}
+
+write_caddyfile() {
+  local routes="$1"
+  {
+    cat deploy/oracle/Caddyfile
+    if [[ -n "$routes" ]]; then printf '\n%s\n' "$routes"; fi
+  } | ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "cat > $REMOTE_CADDYFILE.next && cat $REMOTE_CADDYFILE.next > $REMOTE_CADDYFILE && rm -f $REMOTE_CADDYFILE.next"
 }
 
 secret_or_remote_required() {
@@ -94,7 +109,9 @@ BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "bash -s" < scripts/oracle/bootstrap-host.sh
 ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "sudo chown -R $ORACLE_USER:$ORACLE_USER /opt/cronogpt/app /opt/cronogpt/config /opt/cronogpt/secrets /opt/cronogpt/state && chmod 700 /opt/cronogpt/secrets /opt/cronogpt/state"
 
+SHARED_ROUTES="$(read_shared_routes)"
 sync_app_source
+write_caddyfile "$SHARED_ROUTES"
 
 ssh "${SSH_ARGS[@]}" "$SSH_TARGET" "cat > /opt/cronogpt/config/oracle.env" <<EOF_REMOTE_CONFIG
 CRONOGPT_DOMAIN=${ORACLE_DOMAIN}

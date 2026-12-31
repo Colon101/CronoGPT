@@ -90,3 +90,7 @@ Quick health check:
 ```bash
 curl https://cronogpt.129-159-156-186.sslip.io/
 ```
+
+## Shared Caddy routes
+
+Other apps on the VM add routes to `/opt/cronogpt/app/deploy/oracle/Caddyfile` between `# BEGIN <app>` and `# END <app>` lines. `scripts/oracle/deploy.sh` keeps those blocks; anything outside them is replaced by the repo copy.
