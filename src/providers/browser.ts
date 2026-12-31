@@ -253,6 +253,8 @@ const MAX_DIARY_ARROW_DAYS = 45;
 const ACCOUNT_VERIFICATION_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_FOOD_WRITE_WAIT_SECONDS = 75;
 const DEFAULT_BATCH_WRITE_WAIT_SECONDS = 120;
+// list_custom_foods has a 60 s operation limit; stop early enough to answer.
+const CUSTOM_FOOD_LIST_DETAIL_BUDGET_MS = 35000;
 const DEFAULT_CUSTOM_WRITE_WAIT_SECONDS = 180;
 const DEFAULT_RECIPE_WRITE_WAIT_SECONDS = 20;
 // Version the evidence rules independently from the journal's serialization
@@ -740,8 +742,11 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
   }
 
   async searchFoods(input: SearchFoodsInput) {
+    const limit = input.limit ?? 10;
     return this.withPage("search_foods", async (page) => {
-      const outcome = await this.searchFoodUi(page, input.query, input.limit ?? 10, undefined, {
+      // Always read a second row, so a limit of 1 cannot make an ambiguous
+      // barcode look unique.
+      const outcome = await this.searchFoodUi(page, input.query, Math.max(limit, 2), undefined, {
         searchScope: input.searchScope,
         selectedSource: input.selectedSource,
       });
@@ -752,7 +757,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
         searchScope: input.searchScope ?? "auto",
         selectedSource: input.selectedSource,
         dateStatus: outcome.dateStatus,
-        results,
+        results: results.slice(0, limit),
         selection,
         browserOpened: true,
         writeAttempted: false,
@@ -2005,18 +2010,23 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
 
   async listCustomFoods(input: CustomFoodListInput = {}) {
     return this.withPage("list_custom_foods", async (page) => {
+      const detailDeadline = Date.now() + CUSTOM_FOOD_LIST_DETAIL_BUDGET_MS;
       await this.openApp(page, "#custom-foods");
       const rawText = await waitForCustomItemListText(page, "Custom Foods", this.config.navigationTimeoutMs);
       const names = parseCustomItemListNames(rawText, "Custom Foods");
       const filteredNames = filterCustomItemNames(names, input.query);
       const includeDetails = input.includeDetails !== false;
       const maxDetails = Math.max(0, Math.min(input.maxDetails ?? 10, 25));
-      const details = includeDetails ? await customFoodDetailsForNames(page, filteredNames, maxDetails) : [];
+      const offset = input.detailsOffset ?? 0;
+      const { details, nextIndex } = includeDetails
+        ? await readCustomFoodDetails(page, filteredNames, { offset, maxDetails, deadline: detailDeadline })
+        : { details: [], nextIndex: filteredNames.length };
       return this.result("list_custom_foods", "ok", {
         query: input.query,
         count: filteredNames.length,
         names: filteredNames,
         foods: details,
+        nextDetailsOffset: nextIndex < filteredNames.length ? nextIndex : undefined,
         duplicateGroups: duplicateGroups(details.length ? details.map((food) => food.name) : filteredNames),
       });
     });
@@ -2629,8 +2639,7 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
         }, "Could not find the custom food actions menu.");
       }
       await page.waitForTimeout(500);
-      markPageWriteAttempted(page);
-      const deleteClicked = await clickByText(page, /^(DELETE|DELETE FOOD(?:\.\.\.)?|DELETE \/ RETIRE FOOD(?:\.\.\.)?|REMOVE)$/i);
+      const deleteClicked = await clickFoodMenuDelete(page);
       if (!deleteClicked) {
         const retirement = await retireOpenFoodNatively(page, target.name, ifUsed !== "stop");
         if (retirement.confirmed) {
@@ -2671,6 +2680,16 @@ export class BrowserCronometerProvider extends BaseCronometerProvider {
         }, "Opened the actions menu but could not find a delete action.");
       }
       await page.waitForTimeout(500);
+      const wrongDialog = await cancelUnlessFoodRemovalDialog(page, target.name);
+      if (wrongDialog) {
+        return this.result("delete_custom_food", "needs_manual_step", {
+          input: safeInput(input),
+          target,
+          writeAttempted: false,
+          deleteConfirmation: wrongDialog,
+          nextStep: "Inspect the food in Cronometer before retrying.",
+        }, `Cronometer's confirmation was not about removing exactly this custom food, so it was not confirmed${wrongDialog.cancelled ? "" : ", but the dialog could not be closed"}.`);
+      }
       const confirmation = await handleOptionalDeleteConfirmation(page, target.name, ifUsed);
       if (confirmation.blocked) {
         return this.result("delete_custom_food", "needs_manual_step", {
@@ -5079,6 +5098,41 @@ export async function __dismissSavedItemSuccessNoticeForTests(page: Page) {
   return dismissSavedItemSuccessNotice(page);
 }
 
+const CONFIRMATION_DIALOG_SELECTOR = ".gwt-DialogBox:visible, [role='dialog']:visible, .modal:visible, .popupContent:visible";
+
+/**
+ * Clicks Delete only inside the food's own open menu. Foods with several
+ * measures also show a delete control on every measure row of the editor.
+ */
+async function clickFoodMenuDelete(page: Page) {
+  const menuItem = page.locator(".popup-menu-item:visible")
+    .filter({ hasText: /^\s*DELETE (?:\/ RETIRE )?FOOD(?:\.\.\.|…)?\s*$/i });
+  if (await menuItem.count() !== 1) return false;
+  markPageWriteAttempted(page);
+  await menuItem.click({ timeout: 3000 });
+  return true;
+}
+
+/** True only for a dialog that deletes or retires a food and quotes its exact name. */
+export function isFoodRemovalDialog(dialogText: string, name: string) {
+  const text = normalizeCustomFoodName(dialogText);
+  const target = normalizeCustomFoodName(name);
+  const quoted = [`'${target}'`, `"${target}"`, `“${target}”`, `‘${target}’`].find((candidate) => text.includes(candidate));
+  if (!quoted) return false;
+  const question = text.replaceAll(quoted, " ");
+  return /\b(?:delete|retire)\b/.test(question) && /\bfood\b/.test(question) && !/\bmeasure\b/.test(question);
+}
+
+/** Answers No to any open confirmation that is not about removing this exact food. */
+async function cancelUnlessFoodRemovalDialog(page: Page, name: string) {
+  const dialog = page.locator(CONFIRMATION_DIALOG_SELECTOR).last();
+  if (!(await dialog.isVisible().catch(() => false))) return undefined;
+  const dialogText = compactText(await dialog.innerText().catch(() => ""), 2000);
+  if (isFoodRemovalDialog(dialogText, name)) return undefined;
+  const cancelled = await cancelVisibleDialog(page, dialog);
+  return { dialogVisible: true, dialogText, clicked: false, cancelled };
+}
+
 /**
  * Cronometer's food menu offers "Retire Food..." where it used to offer Delete.
  * Retiring asks a plain Yes/No question that quotes the food's name.
@@ -5095,7 +5149,10 @@ async function retireOpenFoodNatively(page: Page, name: string, allowed: boolean
   await menuItem.click({ timeout: 3000 });
   const dialog = page.getByRole("dialog").filter({ hasText: /Retire Food\?/i });
   await dialog.first().waitFor({ state: "visible", timeout: 5000 }).catch(() => undefined);
-  if (await dialog.count() !== 1) return outcome;
+  if (await dialog.count() !== 1) {
+    outcome.dialogText = (await cancelUnlessFoodRemovalDialog(page, name))?.dialogText;
+    return outcome;
+  }
   outcome.dialogText = compactText(await dialog.innerText(), 2000);
   const quotedName = outcome.dialogText.match(/Retire\s+[“"'](.+)[”"']\?\s+This hides it/i)?.[1];
   const yes = dialog.getByRole("button", { name: /^\s*YES\s*$/i });
@@ -9599,13 +9656,28 @@ function duplicateGroups(names: string[]) {
 }
 
 async function customFoodDetailsForNames(page: Page, names: string[], maxDetails: number) {
+  return (await readCustomFoodDetails(page, names, { offset: 0, maxDetails })).details;
+}
+
+/** Reads foods in list order and stops before the deadline, reporting where to continue. */
+async function readCustomFoodDetails(
+  page: Page,
+  names: string[],
+  options: { offset: number; maxDetails: number; deadline?: number },
+) {
   const details: CustomFoodDetail[] = [];
   const occurrences = new Map<string, number>();
-  const limitedNames = names.slice(0, maxDetails);
-  for (const [listIndex, name] of limitedNames.entries()) {
+  const end = Math.min(names.length, options.offset + options.maxDetails);
+  let nextIndex = Math.max(options.offset, end);
+  for (const [listIndex, name] of names.slice(0, end).entries()) {
+    if (listIndex > options.offset && options.deadline !== undefined && Date.now() >= options.deadline) {
+      nextIndex = listIndex;
+      break;
+    }
     const normalized = name.toLowerCase();
     const occurrence = occurrences.get(normalized) ?? 0;
     occurrences.set(normalized, occurrence + 1);
+    if (listIndex < options.offset) continue;
     await page.goto(`${CRONOMETER_ORIGIN}/#custom-foods`);
     await page.waitForLoadState("domcontentloaded").catch(() => undefined);
     const listText = await waitForCustomItemListText(page, "Custom Foods", 12000).catch(() => "");
@@ -9620,7 +9692,7 @@ async function customFoodDetailsForNames(page: Page, names: string[], maxDetails
   }
   await page.goto(`${CRONOMETER_ORIGIN}/#custom-foods`).catch(() => undefined);
   await waitForCustomItemListText(page, "Custom Foods", 12000).catch(() => undefined);
-  return details;
+  return { details, nextIndex };
 }
 
 async function resolveCustomFoodTargets(
@@ -11604,6 +11676,28 @@ export function chooseFoodLogResult(input: FoodLogInput, results: SearchResult[]
     };
   }
 
+  if (ranked.length > 0 && isBarcodeQuery(input.query)) {
+    // Cronometer matched the barcode itself; the digits never resemble a food
+    // name, so name scoring says nothing about whether the match is right.
+    if (ranked.length === 1) {
+      return {
+        status: "ok" as const,
+        policy,
+        result: ranked[0],
+        candidates,
+        confidence: { ...foodLogConfidence(input.query, ranked[0]), highConfidence: true, barcodeMatch: true },
+      };
+    }
+    return {
+      status: "needs_manual_step" as const,
+      policy,
+      candidates,
+      confidence: { ...foodLogConfidence(input.query, ranked[0], ranked[1]), highConfidence: false },
+      warning: "Cronometer returned several foods for this barcode, so cronogpt refused to log one automatically.",
+      nextStep: "Call log_food with selectedName and selectedSource from search_foods to pin the exact candidate.",
+    };
+  }
+
   const canonical = chooseCanonicalFoodResult(input.query, ranked, selectedSource);
   if (canonical) {
     return {
@@ -11678,6 +11772,10 @@ export function chooseFoodLogResult(input: FoodLogInput, results: SearchResult[]
     warning: "Cronometer returned multiple plausible food matches, so cronogpt refused to log one automatically.",
     nextStep: "Call log_food with selectedName and selectedSource from search_foods to pin the exact candidate. Unsafe best-effort writes are not exposed to ChatGPT.",
   };
+}
+
+function isBarcodeQuery(query: string) {
+  return /^\d+$/.test(query.trim()) && validateBarcode(query).valid;
 }
 
 function foodIdentityTokens(value: string) {
